@@ -4,7 +4,8 @@ RunPod Serverless worker: WAI-illustrious-SDXL text-to-image generation.
 Runs ComfyUI headless inside the worker and drives it through its local
 HTTP API. The checkpoint is downloaded from Civitai on first start
 (Civitai requires an API token for downloads), so set the endpoint
-environment variable CIVITAI_API_TOKEN.
+environment variable CIVITAI_API_TOKEN. The optional SDXL-Lightning
+LoRA (for the fast mode) is public on Hugging Face.
 
 Job input:
   prompt          (str, required)  Danbooru tags and/or natural language
@@ -15,6 +16,15 @@ Job input:
   seed            (int)            -1 = random
   sampler_name    (str)            default "euler_ancestral"
   scheduler       (str)            default "normal"
+  lightning       (bool)           fast mode: SDXL-Lightning 8-step LoRA.
+                                   Also triggered by the app, which sends
+                                   lora_file="sdxl_lightning_8step_lora.safetensors"
+                                   and lora_scale instead of this flag.
+                                   Overrides steps/cfg/sampler/scheduler
+                                   with the tuned set (8 steps, CFG 2.0,
+                                   euler, sgm_uniform).
+  lora_scale      (float)          LoRA strength when Lightning is on
+                                   (0..2, default 1.0).
 
 Returns {"image": <base64 PNG>} or {"error": "..."}.
 Errors are returned as job results; the worker never crash-loops.
@@ -39,10 +49,15 @@ COMFY_DIR = "/comfyui"
 MODELS_DIR = os.path.join(COMFY_DIR, "models")
 
 CKPT_NAME = "wai_illustrious.safetensors"
+LORA_NAME = "sdxl_lightning_8step_lora.safetensors"
 
 # WAI-illustrious-SDXL v17.0 on Civitai (model 827184, Illustrious base).
 # Override with env MODEL_DOWNLOAD_URL to use another version/model.
 DEFAULT_MODEL_URL = "https://civitai.com/api/download/models/2883731?fileId=2763986"
+LIGHTNING_LORA_URL = (
+    "https://huggingface.co/ByteDance/SDXL-Lightning/resolve/main/"
+    "sdxl_lightning_8step_lora.safetensors"
+)
 
 DEFAULT_NEGATIVE = (
     "bad quality, worst quality, worst detail, sketch, censor, lowres, "
@@ -127,6 +142,11 @@ def _ensure_models():
         5_500_000_000,
         token=token,
     )
+    _download(
+        LIGHTNING_LORA_URL,
+        os.path.join(MODELS_DIR, "loras", LORA_NAME),
+        300_000_000,
+    )
 
 
 def _http(method, path, payload=None, timeout=30):
@@ -182,6 +202,16 @@ def _workflow(inp):
     if not prompt:
         raise ValueError("prompt is required")
     negative = str(inp.get("negative_prompt") or DEFAULT_NEGATIVE)
+    # The app signals Lightning mode with lora_file (no boolean flag);
+    # accept either form. The LoRA itself is always the built-in file
+    # downloaded at startup, whatever lora_id label the app sends.
+    lora_file = str(inp.get("lora_file") or "")
+    lightning = bool(inp.get("lightning")) or "lightning" in lora_file.lower()
+    try:
+        lora_scale = float(inp.get("lora_scale", 1.0))
+    except (TypeError, ValueError):
+        lora_scale = 1.0
+    lora_scale = max(0.0, min(2.0, lora_scale))
 
     def _dim(name, default):
         v = int(inp.get(name, default))
@@ -190,55 +220,77 @@ def _workflow(inp):
 
     width = _dim("width", 832)
     height = _dim("height", 1216)
-    steps = max(1, min(60, int(inp.get("steps", 25))))
-    cfg = max(1.0, min(10.0, float(inp.get("cfg", 5.5))))
     seed = int(inp.get("seed", -1))
     if seed < 0:
         seed = random.randint(0, 2**31 - 1)
-    sampler = str(inp.get("sampler_name") or "euler_ancestral")
-    scheduler = str(inp.get("scheduler") or "normal")
 
-    return {
+    if lightning:
+        # Tuned set for the SDXL-Lightning 8-step LoRA; the LoRA is
+        # distilled for exactly these, so other inputs are overridden.
+        steps, cfg, sampler, scheduler = 8, 2.0, "euler", "sgm_uniform"
+    else:
+        steps = max(1, min(60, int(inp.get("steps", 25))))
+        cfg = max(1.0, min(10.0, float(inp.get("cfg", 5.5))))
+        sampler = str(inp.get("sampler_name") or "euler_ancestral")
+        scheduler = str(inp.get("scheduler") or "normal")
+
+    nodes = {
         "1": {
             "class_type": "CheckpointLoaderSimple",
             "inputs": {"ckpt_name": CKPT_NAME},
         },
-        "2": {
-            "class_type": "CLIPTextEncode",
-            "inputs": {"clip": ["1", 1], "text": prompt},
-        },
-        "3": {
-            "class_type": "CLIPTextEncode",
-            "inputs": {"clip": ["1", 1], "text": negative},
-        },
-        "4": {
-            "class_type": "EmptyLatentImage",
-            "inputs": {"width": width, "height": height, "batch_size": 1},
-        },
-        "5": {
-            "class_type": "KSampler",
+    }
+    if lightning:
+        nodes["2"] = {
+            "class_type": "LoraLoader",
             "inputs": {
                 "model": ["1", 0],
-                "positive": ["2", 0],
-                "negative": ["3", 0],
-                "latent_image": ["4", 0],
-                "seed": seed,
-                "steps": steps,
-                "cfg": cfg,
-                "sampler_name": sampler,
-                "scheduler": scheduler,
-                "denoise": 1.0,
+                "clip": ["1", 1],
+                "lora_name": LORA_NAME,
+                "strength_model": lora_scale,
+                "strength_clip": lora_scale,
             },
-        },
-        "6": {
-            "class_type": "VAEDecode",
-            "inputs": {"samples": ["5", 0], "vae": ["1", 2]},
-        },
-        "7": {
-            "class_type": "SaveImage",
-            "inputs": {"images": ["6", 0], "filename_prefix": "wai"},
+        }
+        model_ref, clip_ref = ["2", 0], ["2", 1]
+    else:
+        model_ref, clip_ref = ["1", 0], ["1", 1]
+
+    nodes["3"] = {
+        "class_type": "CLIPTextEncode",
+        "inputs": {"clip": clip_ref, "text": prompt},
+    }
+    nodes["4"] = {
+        "class_type": "CLIPTextEncode",
+        "inputs": {"clip": clip_ref, "text": negative},
+    }
+    nodes["5"] = {
+        "class_type": "EmptyLatentImage",
+        "inputs": {"width": width, "height": height, "batch_size": 1},
+    }
+    nodes["6"] = {
+        "class_type": "KSampler",
+        "inputs": {
+            "model": model_ref,
+            "positive": ["3", 0],
+            "negative": ["4", 0],
+            "latent_image": ["5", 0],
+            "seed": seed,
+            "steps": steps,
+            "cfg": cfg,
+            "sampler_name": sampler,
+            "scheduler": scheduler,
+            "denoise": 1.0,
         },
     }
+    nodes["7"] = {
+        "class_type": "VAEDecode",
+        "inputs": {"samples": ["6", 0], "vae": ["1", 2]},
+    }
+    nodes["8"] = {
+        "class_type": "SaveImage",
+        "inputs": {"images": ["7", 0], "filename_prefix": "wai"},
+    }
+    return nodes
 
 
 def _generate(inp):
