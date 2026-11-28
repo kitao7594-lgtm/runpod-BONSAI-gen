@@ -179,8 +179,14 @@ def _civitai_latest_version_id(model_id, token):
     req = urllib.request.Request(
         f"https://civitai.com/api/v1/models/{model_id}", headers=headers
     )
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(
+            f"Civitai model {model_id} was not found (HTTP {exc.code}); "
+            "it may have been deleted from Civitai"
+        ) from exc
     versions = data.get("modelVersions") or []
     if not versions:
         raise RuntimeError(f"Civitai model {model_id} has no downloadable versions")
@@ -197,6 +203,17 @@ def _resolve_lora_file(spec, token):
     to the model's latest version.
     """
     loras_dir = os.path.join(MODELS_DIR, "loras")
+    # civarchive also lists platform mirrors (SeaArt, CivitasBay, ...)
+    # whose IDs are not Civitai IDs; those files cannot be fetched
+    # through Civitai. Fail loudly instead of guessing an ID.
+    m = re.search(r"civarchive\.com/([a-z]+)/models/", spec)
+    if m is not None:
+        raise ValueError(
+            f"This civarchive URL is the {m.group(1)} platform version, "
+            "which has no Civitai ID and cannot be downloaded automatically. "
+            "Use the model's civitai.com page URL (or its "
+            "civarchive.com/models/<numeric id> page) instead."
+        )
     m = re.search(r"modelVersionId=(\d+)", spec) or re.search(
         r"civitai\.com/api/download/models/(\d+)", spec
     )
@@ -204,7 +221,7 @@ def _resolve_lora_file(spec, token):
         return _download_civitai_version(m.group(1), token)
     if spec.isdigit():
         return _download_civitai_version(spec, token)
-    m = re.search(r"/models/(\d+)", spec)
+    m = re.search(r"/models/(\d+)(?:[/?#]|$)", spec)
     if m is not None and ("civitai" in spec or "civarchive" in spec):
         version_id = _civitai_latest_version_id(m.group(1), token)
         return _download_civitai_version(version_id, token)
@@ -238,14 +255,19 @@ def _ensure_user_loras(inp):
         if not isinstance(spec, dict):
             continue
         ref = str(spec.get("url") or spec.get("id") or "").strip()
-        if not ref:
+        version_id = str(spec.get("version_id") or "").strip()
+        if not ref and not version_id:
             continue
         try:
             scale = float(spec.get("scale", spec.get("strength", 1.0)))
         except (TypeError, ValueError):
             scale = 1.0
         scale = max(0.0, min(2.0, scale))
-        resolved.append((_resolve_lora_file(ref, token), scale))
+        if version_id.isdigit():
+            filename = _download_civitai_version(version_id, token)
+        else:
+            filename = _resolve_lora_file(ref, token)
+        resolved.append((filename, scale))
     return resolved
 
 
