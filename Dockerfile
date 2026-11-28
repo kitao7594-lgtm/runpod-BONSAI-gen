@@ -1,6 +1,6 @@
 FROM runpod/pytorch:2.8.0-py3.11-cuda12.8.1-cudnn-devel-ubuntu22.04
 
-# ComfyUI (headless inference engine for the Anima architecture).
+# ComfyUI (headless inference engine).
 # The base image already ships torch 2.8.0 + torchvision built for
 # CUDA 12.8, so torch lines are filtered out of ComfyUI's requirements
 # to avoid replacing them with a mismatched build.
@@ -14,14 +14,9 @@ RUN grep -v -E '^(torch|torchvision|torchaudio)([=<>~ ]|$)' requirements.txt > /
 COPY requirements.txt /tmp/worker-req.txt
 RUN pip install --no-cache-dir -r /tmp/worker-req.txt
 
-# Public Anima companion files (text encoder + VAE) baked into the image.
-# The bonsAI checkpoint itself is downloaded by handler.py at startup
-# because Civitai requires an API token for downloads.
-RUN mkdir -p models/text_encoders models/vae models/diffusion_models \
-    && wget -q -O models/text_encoders/qwen_3_06b_base.safetensors \
-       "https://huggingface.co/circlestone-labs/Anima/resolve/main/split_files/text_encoders/qwen_3_06b_base.safetensors" \
-    && wget -q -O models/vae/qwen_image_vae.safetensors \
-       "https://huggingface.co/circlestone-labs/Anima/resolve/main/split_files/vae/qwen_image_vae.safetensors"
+# The checkpoint (WAI-illustrious-SDXL) is downloaded by handler.py at
+# startup because Civitai requires an API token for downloads.
+RUN mkdir -p models/checkpoints
 
 COPY handler.py /handler.py
 WORKDIR /

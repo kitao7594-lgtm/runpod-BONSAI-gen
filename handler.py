@@ -1,12 +1,10 @@
 """
-RunPod Serverless worker: bonsAI (Anima) text-to-image generation.
+RunPod Serverless worker: WAI-illustrious-SDXL text-to-image generation.
 
 Runs ComfyUI headless inside the worker and drives it through its local
-HTTP API. The bonsAI checkpoint itself is downloaded from Civitai on
-first start (Civitai requires an API token for downloads), so set the
-endpoint environment variable CIVITAI_API_TOKEN. The Anima text encoder
-and VAE are public on Hugging Face and are baked into the image, but are
-also re-downloaded here if missing.
+HTTP API. The checkpoint is downloaded from Civitai on first start
+(Civitai requires an API token for downloads), so set the endpoint
+environment variable CIVITAI_API_TOKEN.
 
 Job input:
   prompt          (str, required)  Danbooru tags and/or natural language
@@ -16,7 +14,7 @@ Job input:
   cfg             (float)          1..10,  default 5.5
   seed            (int)            -1 = random
   sampler_name    (str)            default "euler_ancestral"
-  scheduler       (str)            default "simple"
+  scheduler       (str)            default "normal"
 
 Returns {"image": <base64 PNG>} or {"error": "..."}.
 Errors are returned as job results; the worker never crash-loops.
@@ -40,19 +38,16 @@ COMFY_BASE = "http://127.0.0.1:8188"
 COMFY_DIR = "/comfyui"
 MODELS_DIR = os.path.join(COMFY_DIR, "models")
 
-UNET_NAME = "bonsai_anima.safetensors"
-TEXT_ENCODER_NAME = "qwen_3_06b_base.safetensors"
-VAE_NAME = "qwen_image_vae.safetensors"
+CKPT_NAME = "wai_illustrious.safetensors"
 
-# Latest Anima version of bonsAI on Civitai ("Sleepless", model 2594596).
-# Override with env BONSAI_DOWNLOAD_URL to use another version/file.
-DEFAULT_BONSAI_URL = "https://civitai.com/api/download/models/3423559?fileId=3318088"
-HF_BASE = "https://huggingface.co/circlestone-labs/Anima/resolve/main/split_files"
+# WAI-illustrious-SDXL v17.0 on Civitai (model 827184, Illustrious base).
+# Override with env MODEL_DOWNLOAD_URL to use another version/model.
+DEFAULT_MODEL_URL = "https://civitai.com/api/download/models/2883731?fileId=2763986"
 
 DEFAULT_NEGATIVE = (
-    "worst quality, low quality, score_1, score_2, score_3, bad anatomy, "
-    "bad hands, missing fingers, extra fingers, extra arms, extra legs, "
-    "duplicate, text, watermark, signature"
+    "bad quality, worst quality, worst detail, sketch, censor, lowres, "
+    "bad anatomy, bad hands, missing fingers, extra fingers, extra arms, "
+    "extra legs, duplicate, watermark, signature, username"
 )
 
 _state = {"ready": False, "proc": None}
@@ -125,21 +120,11 @@ def _download(url, dest, min_bytes, token=""):
 
 def _ensure_models():
     token = os.environ.get("CIVITAI_API_TOKEN", "")
-    bonsai_url = os.environ.get("BONSAI_DOWNLOAD_URL", DEFAULT_BONSAI_URL)
+    model_url = os.environ.get("MODEL_DOWNLOAD_URL", DEFAULT_MODEL_URL)
     _download(
-        f"{HF_BASE}/text_encoders/{TEXT_ENCODER_NAME}",
-        os.path.join(MODELS_DIR, "text_encoders", TEXT_ENCODER_NAME),
-        1_000_000_000,
-    )
-    _download(
-        f"{HF_BASE}/vae/{VAE_NAME}",
-        os.path.join(MODELS_DIR, "vae", VAE_NAME),
-        200_000_000,
-    )
-    _download(
-        bonsai_url,
-        os.path.join(MODELS_DIR, "diffusion_models", UNET_NAME),
-        3_500_000_000,
+        model_url,
+        os.path.join(MODELS_DIR, "checkpoints", CKPT_NAME),
+        5_500_000_000,
         token=token,
     )
 
@@ -211,44 +196,32 @@ def _workflow(inp):
     if seed < 0:
         seed = random.randint(0, 2**31 - 1)
     sampler = str(inp.get("sampler_name") or "euler_ancestral")
-    scheduler = str(inp.get("scheduler") or "simple")
+    scheduler = str(inp.get("scheduler") or "normal")
 
     return {
         "1": {
-            "class_type": "UNETLoader",
-            "inputs": {"unet_name": UNET_NAME, "weight_dtype": "default"},
+            "class_type": "CheckpointLoaderSimple",
+            "inputs": {"ckpt_name": CKPT_NAME},
         },
         "2": {
-            "class_type": "CLIPLoader",
-            "inputs": {
-                "clip_name": TEXT_ENCODER_NAME,
-                "type": "stable_diffusion",
-                "device": "default",
-            },
+            "class_type": "CLIPTextEncode",
+            "inputs": {"clip": ["1", 1], "text": prompt},
         },
         "3": {
-            "class_type": "VAELoader",
-            "inputs": {"vae_name": VAE_NAME},
+            "class_type": "CLIPTextEncode",
+            "inputs": {"clip": ["1", 1], "text": negative},
         },
         "4": {
-            "class_type": "CLIPTextEncode",
-            "inputs": {"clip": ["2", 0], "text": prompt},
-        },
-        "5": {
-            "class_type": "CLIPTextEncode",
-            "inputs": {"clip": ["2", 0], "text": negative},
-        },
-        "6": {
             "class_type": "EmptyLatentImage",
             "inputs": {"width": width, "height": height, "batch_size": 1},
         },
-        "7": {
+        "5": {
             "class_type": "KSampler",
             "inputs": {
                 "model": ["1", 0],
-                "positive": ["4", 0],
-                "negative": ["5", 0],
-                "latent_image": ["6", 0],
+                "positive": ["2", 0],
+                "negative": ["3", 0],
+                "latent_image": ["4", 0],
                 "seed": seed,
                 "steps": steps,
                 "cfg": cfg,
@@ -257,13 +230,13 @@ def _workflow(inp):
                 "denoise": 1.0,
             },
         },
-        "8": {
+        "6": {
             "class_type": "VAEDecode",
-            "inputs": {"samples": ["7", 0], "vae": ["3", 0]},
+            "inputs": {"samples": ["5", 0], "vae": ["1", 2]},
         },
-        "9": {
+        "7": {
             "class_type": "SaveImage",
-            "inputs": {"images": ["8", 0], "filename_prefix": "bonsai"},
+            "inputs": {"images": ["6", 0], "filename_prefix": "wai"},
         },
     }
 
