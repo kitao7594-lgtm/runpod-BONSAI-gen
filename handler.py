@@ -25,6 +25,17 @@ Job input:
                                    euler, sgm_uniform).
   lora_scale      (float)          LoRA strength when Lightning is on
                                    (0..2, default 1.0).
+  loras           (list)           extra LoRAs to stack, each an object
+                                   {"url": <civarchive.com / civitai.com
+                                    model page URL (with or without
+                                    ?modelVersionId=), a bare Civitai
+                                    version ID, or a direct .safetensors
+                                    URL>, "scale": 0..2 (default 1.0)}.
+                                   Max 6, applied in the given order,
+                                   before the Lightning LoRA when the
+                                   fast mode is on. Files are downloaded
+                                   with CIVITAI_API_TOKEN and cached in
+                                   models/loras for the worker's life.
 
 Returns {"image": <base64 PNG>} or {"error": "..."}.
 Errors are returned as job results; the worker never crash-loops.
@@ -34,6 +45,7 @@ import base64
 import json
 import os
 import random
+import re
 import subprocess
 import sys
 import time
@@ -149,6 +161,94 @@ def _ensure_models():
     )
 
 
+def _download_civitai_version(version_id, token):
+    filename = f"civitai_{version_id}.safetensors"
+    _download(
+        f"https://civitai.com/api/download/models/{version_id}",
+        os.path.join(MODELS_DIR, "loras", filename),
+        1_000_000,
+        token=token,
+    )
+    return filename
+
+
+def _civitai_latest_version_id(model_id, token):
+    headers = {"User-Agent": _UA}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(
+        f"https://civitai.com/api/v1/models/{model_id}", headers=headers
+    )
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    versions = data.get("modelVersions") or []
+    if not versions:
+        raise RuntimeError(f"Civitai model {model_id} has no downloadable versions")
+    return int(versions[0]["id"])
+
+
+def _resolve_lora_file(spec, token):
+    """Download (if needed) the LoRA a user reference points to and
+    return its file name inside models/loras.
+
+    civarchive.com is a catalog that reuses Civitai's model/version
+    IDs, so a civarchive page URL resolves to a Civitai download with
+    the existing token. A page URL without ?modelVersionId= falls back
+    to the model's latest version.
+    """
+    loras_dir = os.path.join(MODELS_DIR, "loras")
+    m = re.search(r"modelVersionId=(\d+)", spec) or re.search(
+        r"civitai\.com/api/download/models/(\d+)", spec
+    )
+    if m is not None:
+        return _download_civitai_version(m.group(1), token)
+    if spec.isdigit():
+        return _download_civitai_version(spec, token)
+    m = re.search(r"/models/(\d+)", spec)
+    if m is not None and ("civitai" in spec or "civarchive" in spec):
+        version_id = _civitai_latest_version_id(m.group(1), token)
+        return _download_civitai_version(version_id, token)
+    if spec.startswith("http"):
+        filename = os.path.basename(urllib.parse.urlparse(spec).path)
+        if not filename.endswith(".safetensors"):
+            raise ValueError(
+                f"Direct LoRA URL must point to a .safetensors file: {spec}"
+            )
+        filename = re.sub(r"[^A-Za-z0-9._-]", "_", filename)
+        _download(
+            spec,
+            os.path.join(loras_dir, filename),
+            1_000_000,
+            token=token if "civitai" in spec else "",
+        )
+        return filename
+    raise ValueError(f"Unrecognized LoRA reference: {spec}")
+
+
+def _ensure_user_loras(inp):
+    """Resolve the job's `loras` list to [(filename, scale), ...]."""
+    specs = inp.get("loras") or []
+    if not isinstance(specs, list):
+        return []
+    token = os.environ.get("CIVITAI_API_TOKEN", "")
+    resolved = []
+    for spec in specs[:6]:
+        if isinstance(spec, str):
+            spec = {"url": spec}
+        if not isinstance(spec, dict):
+            continue
+        ref = str(spec.get("url") or spec.get("id") or "").strip()
+        if not ref:
+            continue
+        try:
+            scale = float(spec.get("scale", spec.get("strength", 1.0)))
+        except (TypeError, ValueError):
+            scale = 1.0
+        scale = max(0.0, min(2.0, scale))
+        resolved.append((_resolve_lora_file(ref, token), scale))
+    return resolved
+
+
 def _http(method, path, payload=None, timeout=30):
     data = None
     headers = {}
@@ -197,7 +297,7 @@ def _start_comfy():
     raise RuntimeError("ComfyUI did not become ready within 300 seconds")
 
 
-def _workflow(inp):
+def _workflow(inp, user_loras=()):
     prompt = str(inp.get("prompt") or "").strip()
     if not prompt:
         raise ValueError("prompt is required")
@@ -240,40 +340,52 @@ def _workflow(inp):
             "inputs": {"ckpt_name": CKPT_NAME},
         },
     }
-    if lightning:
-        nodes["2"] = {
+    model_ref, clip_ref = ["1", 0], ["1", 1]
+    next_id = 2
+
+    def _add_lora(filename, scale):
+        nonlocal model_ref, clip_ref, next_id
+        nid = str(next_id)
+        next_id += 1
+        nodes[nid] = {
             "class_type": "LoraLoader",
             "inputs": {
-                "model": ["1", 0],
-                "clip": ["1", 1],
-                "lora_name": LORA_NAME,
-                "strength_model": lora_scale,
-                "strength_clip": lora_scale,
+                "model": model_ref,
+                "clip": clip_ref,
+                "lora_name": filename,
+                "strength_model": scale,
+                "strength_clip": scale,
             },
         }
-        model_ref, clip_ref = ["2", 0], ["2", 1]
-    else:
-        model_ref, clip_ref = ["1", 0], ["1", 1]
+        model_ref, clip_ref = [nid, 0], [nid, 1]
 
-    nodes["3"] = {
-        "class_type": "CLIPTextEncode",
-        "inputs": {"clip": clip_ref, "text": prompt},
-    }
-    nodes["4"] = {
-        "class_type": "CLIPTextEncode",
-        "inputs": {"clip": clip_ref, "text": negative},
-    }
-    nodes["5"] = {
-        "class_type": "EmptyLatentImage",
-        "inputs": {"width": width, "height": height, "batch_size": 1},
-    }
-    nodes["6"] = {
-        "class_type": "KSampler",
-        "inputs": {
+    # User LoRAs stack in the given order; Lightning goes last so its
+    # distillation applies to the final stacked model.
+    for filename, scale in user_loras:
+        _add_lora(filename, scale)
+    if lightning:
+        _add_lora(LORA_NAME, lora_scale)
+
+    def _node(class_type, inputs):
+        nonlocal next_id
+        nid = str(next_id)
+        next_id += 1
+        nodes[nid] = {"class_type": class_type, "inputs": inputs}
+        return nid
+
+    pos_id = _node("CLIPTextEncode", {"clip": clip_ref, "text": prompt})
+    neg_id = _node("CLIPTextEncode", {"clip": clip_ref, "text": negative})
+    latent_id = _node(
+        "EmptyLatentImage",
+        {"width": width, "height": height, "batch_size": 1},
+    )
+    sampler_id = _node(
+        "KSampler",
+        {
             "model": model_ref,
-            "positive": ["3", 0],
-            "negative": ["4", 0],
-            "latent_image": ["5", 0],
+            "positive": [pos_id, 0],
+            "negative": [neg_id, 0],
+            "latent_image": [latent_id, 0],
             "seed": seed,
             "steps": steps,
             "cfg": cfg,
@@ -281,21 +393,21 @@ def _workflow(inp):
             "scheduler": scheduler,
             "denoise": 1.0,
         },
-    }
-    nodes["7"] = {
-        "class_type": "VAEDecode",
-        "inputs": {"samples": ["6", 0], "vae": ["1", 2]},
-    }
-    nodes["8"] = {
-        "class_type": "SaveImage",
-        "inputs": {"images": ["7", 0], "filename_prefix": "wai"},
-    }
+    )
+    decode_id = _node(
+        "VAEDecode", {"samples": [sampler_id, 0], "vae": ["1", 2]}
+    )
+    _node(
+        "SaveImage",
+        {"images": [decode_id, 0], "filename_prefix": "wai"},
+    )
     return nodes
 
 
 def _generate(inp):
     _start_comfy()
-    workflow = _workflow(inp)
+    user_loras = _ensure_user_loras(inp)
+    workflow = _workflow(inp, user_loras)
     prompt_id = str(uuid.uuid4())
     _, body = _http(
         "POST", "/prompt", {"prompt": workflow, "client_id": prompt_id}, timeout=60
