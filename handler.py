@@ -58,30 +58,69 @@ DEFAULT_NEGATIVE = (
 _state = {"ready": False, "proc": None}
 
 
-def _download(url, dest, min_bytes, token=""):
-    if os.path.exists(dest) and os.path.getsize(dest) >= min_bytes:
-        return
-    os.makedirs(os.path.dirname(dest), exist_ok=True)
-    headers = {}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    req = urllib.request.Request(url, headers=headers)
+_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+)
+
+
+def _fetch_to_file(url, dest, headers):
     tmp = dest + ".part"
+    req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=120) as resp, open(tmp, "wb") as f:
         while True:
             chunk = resp.read(1024 * 1024)
             if not chunk:
                 break
             f.write(chunk)
-    size = os.path.getsize(tmp)
-    if size < min_bytes:
-        os.remove(tmp)
-        raise RuntimeError(
-            f"Download too small ({size} bytes) for {os.path.basename(dest)}. "
-            "If this is the Civitai checkpoint, check CIVITAI_API_TOKEN."
-        )
-    os.rename(tmp, dest)
-    print(f"[worker] downloaded {dest} ({size} bytes)", flush=True)
+    return tmp
+
+
+def _download(url, dest, min_bytes, token=""):
+    if os.path.exists(dest) and os.path.getsize(dest) >= min_bytes:
+        return
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    # Civitai sits behind Cloudflare, which rejects the default
+    # Python-urllib user agent with 403, so always send a browser UA.
+    # For the token, try the Authorization header first and fall back
+    # to the ?token= query parameter Civitai also accepts.
+    attempts = []
+    if token:
+        attempts.append((url, {"User-Agent": _UA, "Authorization": f"Bearer {token}"}))
+        sep = "&" if "?" in url else "?"
+        attempts.append((f"{url}{sep}token={token}", {"User-Agent": _UA}))
+    else:
+        attempts.append((url, {"User-Agent": _UA}))
+
+    last_error = None
+    for attempt_url, headers in attempts:
+        try:
+            tmp = _fetch_to_file(attempt_url, dest, headers)
+            size = os.path.getsize(tmp)
+            if size < min_bytes:
+                os.remove(tmp)
+                raise RuntimeError(
+                    f"Download too small ({size} bytes) for {os.path.basename(dest)}"
+                )
+            os.rename(tmp, dest)
+            print(f"[worker] downloaded {dest} ({size} bytes)", flush=True)
+            return
+        except urllib.error.HTTPError as exc:
+            body = ""
+            try:
+                body = exc.read().decode("utf-8", "replace")[:300]
+            except Exception:
+                pass
+            last_error = f"HTTP {exc.code} for {os.path.basename(dest)}: {body}"
+            print(f"[worker] download attempt failed: {last_error}", flush=True)
+        except Exception as exc:
+            last_error = f"{type(exc).__name__}: {exc}"
+            print(f"[worker] download attempt failed: {last_error}", flush=True)
+    raise RuntimeError(
+        f"All download attempts failed for {os.path.basename(dest)}. "
+        f"Last error: {last_error}. "
+        "If this is the Civitai checkpoint, check CIVITAI_API_TOKEN."
+    )
 
 
 def _ensure_models():
